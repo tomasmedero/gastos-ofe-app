@@ -13,8 +13,11 @@ type Expense = {
   status: 'pending' | 'paid'
   createdAt: string
   paidAt: string | null
+  monthly?: boolean
+  reminders?: Reminder[]
 }
-type Action = { id: string; kind: 'pay' | 'discard' }
+type Reminder = { daysBefore: number; date: string; status: 'scheduled' | 'sent' | 'failed' | 'elapsed' | 'cancelled'; lastAttemptAt: string | null }
+type Action = { id: string; kind: 'pay' | 'unpay' | 'discard' | 'stop-repeating' }
 type FieldErrors = Partial<Record<'description' | 'amount' | 'date' | 'email', string>>
 interface InstallPromptEvent extends Event {
   prompt(): Promise<void>
@@ -32,7 +35,41 @@ const dateFormatter = new Intl.DateTimeFormat('es-AR', {
 })
 const dateTimeFormatter = new Intl.DateTimeFormat('es-AR', {
   day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  timeZone: 'America/Argentina/Buenos_Aires',
 })
+const monthFormatter = new Intl.DateTimeFormat('es-AR', { month: 'long', year: 'numeric', timeZone: 'UTC' })
+const paymentMonthFormatter = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', timeZone: 'America/Argentina/Buenos_Aires' })
+const reminderLabels = { scheduled: 'Programado', sent: 'Enviado', failed: 'Falló', elapsed: 'Venció sin envío registrado', cancelled: 'Cancelado' }
+const confirmation = {
+  pay: { title: '¿Marcar como pagado?', detail: 'Pasará al historial y se pausarán los avisos.', done: 'Gasto guardado en el historial.' },
+  unpay: { title: '¿Deshacer el pago?', detail: 'Volverá a Pendientes y se reactivarán los avisos que correspondan.', done: 'El gasto volvió a Pendientes.' },
+  discard: { title: '¿Descartar gasto?', detail: 'Se eliminará definitivamente.', done: 'Gasto descartado.' },
+  'stop-repeating': { title: '¿Detener la repetición?', detail: 'Se conservará este gasto y dejarán de generarse nuevas cuotas.', done: 'Repetición detenida.' },
+}
+
+function paymentMonth(paidAt: string | null): string {
+  if (!paidAt) return ''
+  const parts = paymentMonthFormatter.formatToParts(new Date(paidAt))
+  return parts.find(part => part.type === 'year')!.value + '-' + parts.find(part => part.type === 'month')!.value
+}
+
+function ExpenseReminders({ expense }: { expense: Expense }) {
+  if (!expense.email) return <span className="go-email-empty">Sin aviso</span>
+  const latest = expense.reminders?.filter(reminder => reminder.lastAttemptAt).at(-1)
+  return (
+    <details className="go-reminders">
+      <summary>{expense.email}{latest && <small data-status={latest.status}><strong>{reminderLabels[latest.status]}</strong></small>}</summary>
+      {expense.reminders?.length ? (
+        <ul>{expense.reminders.map(reminder => (
+          <li key={reminder.daysBefore} data-status={reminder.status}>
+            <strong>{reminderLabels[reminder.status]}</strong> · {formatDate(reminder.date)}
+            {reminder.lastAttemptAt && <small>Último intento: {dateTimeFormatter.format(new Date(reminder.lastAttemptAt))}</small>}
+          </li>
+        ))}</ul>
+      ) : <small>Sin estado registrado</small>}
+    </details>
+  )
+}
 
 class ApiError extends Error {
   status: number
@@ -80,6 +117,7 @@ function formatDate(value: string | null): string {
 export default function App() {
   const [person, setPerson] = useState<Person>('Ofelia')
   const [view, setView] = useState<View>('pending')
+  const [historyMonth, setHistoryMonth] = useState('')
   const [expenses, setExpenses] = useState<Expense[]>([])
   const [token, setToken] = useState(() => sessionStorage.getItem(TOKEN_KEY) || '')
   const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light')
@@ -94,6 +132,7 @@ export default function App() {
   const [dueDate, setDueDate] = useState('')
   const [unknownDate, setUnknownDate] = useState(false)
   const [useEmail, setUseEmail] = useState(false)
+  const [monthly, setMonthly] = useState(false)
   const [email, setEmail] = useState('')
   const [errors, setErrors] = useState<FieldErrors>({})
   const [action, setAction] = useState<Action | null>(null)
@@ -112,9 +151,10 @@ export default function App() {
   const paid = expenses
     .filter(item => item.person === person && item.status === 'paid')
     .sort((left, right) => (right.paidAt || '').localeCompare(left.paidAt || ''))
-  const visibleExpenses = view === 'pending' ? pending : paid
+  const months = [...new Set(paid.map(item => paymentMonth(item.paidAt)).filter(Boolean))]
+  const visibleExpenses = view === 'pending' ? pending : paid.filter(item => !historyMonth || paymentMonth(item.paidAt) === historyMonth)
   const total = visibleExpenses.reduce((sum, item) => sum + item.cents, 0)
-  const selectedExpense = expenses.find(item => item.id === action?.id && item.status === 'pending')
+  const selectedExpense = expenses.find(item => item.id === action?.id)
 
   useEffect(() => {
     localStorage.setItem(THEME_KEY, theme)
@@ -181,6 +221,7 @@ export default function App() {
     setDueDate('')
     setUnknownDate(false)
     setUseEmail(false)
+    setMonthly(false)
     setEmail('')
     setErrors({})
     addDialog.current?.showModal()
@@ -195,6 +236,7 @@ export default function App() {
     setDueDate(item.dueDate || '')
     setUnknownDate(!item.dueDate)
     setUseEmail(Boolean(item.email))
+    setMonthly(Boolean(item.monthly))
     setEmail(item.email || '')
     setErrors({})
     addDialog.current?.showModal()
@@ -224,11 +266,12 @@ export default function App() {
     try {
       const item = await api<Expense>(token, editingId ? `/api/expenses/${editingId}` : '/api/expenses', {
         method: editingId ? 'PATCH' : 'POST',
-        body: JSON.stringify({ person: formPerson, description: cleanDescription, cents, dueDate: unknownDate ? null : dueDate, email: cleanEmail }),
+        body: JSON.stringify({ person: formPerson, description: cleanDescription, cents, dueDate: unknownDate ? null : dueDate, email: cleanEmail, monthly: monthly && !unknownDate && Boolean(dueDate) }),
       })
       setExpenses(previous => editingId ? previous.map(existing => existing.id === item.id ? item : existing) : [item, ...previous])
       addDialog.current?.close()
       setEditingId(null)
+      if (!editingId) setView('pending')
       flash(editingId ? 'Gasto actualizado.' : 'Gasto agregado.')
     } catch (error) {
       flash(error instanceof Error ? error.message : 'No se pudo guardar el gasto.')
@@ -246,19 +289,19 @@ export default function App() {
   }
 
   async function confirm() {
-    if (!action || !selectedExpense) return
+    if (!action || !selectedExpense || working) return
     setWorking(true)
     try {
       const { kind, id } = action
-      if (kind === 'pay') {
-        const paidExpense = await api<Expense>(token, `/api/expenses/${id}/pay`, { method: 'PATCH' })
-        setExpenses(previous => previous.map(item => item.id === id ? paidExpense : item))
+      if (kind !== 'discard') {
+        const updatedExpense = await api<Expense>(token, `/api/expenses/${id}/${kind}`, { method: 'PATCH' })
+        setExpenses(previous => previous.map(item => item.id === id ? updatedExpense : item))
       } else {
         await api(token, `/api/expenses/${id}`, { method: 'DELETE' })
         setExpenses(previous => previous.filter(item => item.id !== id))
       }
       closeConfirm()
-      flash(kind === 'pay' ? 'Gasto pagado y guardado en el historial.' : 'Gasto descartado.')
+      flash(confirmation[kind].done)
     } catch (error) {
       flash(error instanceof Error ? error.message : 'No se pudo actualizar el gasto.')
     } finally { setWorking(false) }
@@ -269,6 +312,7 @@ export default function App() {
     event.preventDefault()
     const next = event.key === 'Home' ? PEOPLE[0] : event.key === 'End' ? PEOPLE[1] : PEOPLE[1 - PEOPLE.indexOf(person)]
     setPerson(next)
+    setHistoryMonth('')
     tabRefs.current[next]?.focus()
   }
 
@@ -285,6 +329,7 @@ export default function App() {
           <input id="go-token" type="password" value={tokenInput} onChange={event => setTokenInput(event.target.value)} autoComplete="off" required />
           {connectionError && <p className="go-error" role="alert">{connectionError}</p>}
           <button className="go-primary" type="submit">Conectar</button>
+          <p><a href="/privacidad.html">Política de privacidad</a></p>
         </form></main>
       ) : loading ? <main className="go-main"><p role="status">Cargando gastos…</p></main> : connectionError ? (
         <main className="go-main"><div className="go-auth"><h1>No se pudo conectar</h1><p role="alert">{connectionError}</p><button className="go-primary" type="button" onClick={() => window.location.reload()}>Reintentar</button></div></main>
@@ -304,11 +349,18 @@ export default function App() {
               <button key={name} ref={element => { tabRefs.current[name] = element }}
                 className="go-tab" role="tab" id={`tab-${name.toLowerCase()}`}
                 aria-controls="expense-panel" aria-selected={person === name}
-                tabIndex={person === name ? 0 : -1} onClick={() => setPerson(name)} onKeyDown={onTabKeyDown}>
+                tabIndex={person === name ? 0 : -1} onClick={() => { setPerson(name); setHistoryMonth('') }} onKeyDown={onTabKeyDown}>
                 {name}
               </button>
             ))}
           </div>
+          {view === 'paid' && <label className="go-month-filter">Mes de pago
+            <select value={historyMonth} onChange={event => setHistoryMonth(event.target.value)}>
+              <option value="">Todos los meses</option>
+              {historyMonth && !months.includes(historyMonth) && <option value={historyMonth}>{monthFormatter.format(new Date(historyMonth + '-01T00:00:00Z'))}</option>}
+              {months.map(month => <option key={month} value={month}>{monthFormatter.format(new Date(month + '-01T00:00:00Z'))}</option>)}
+            </select>
+          </label>}
           <div className="go-summary" aria-live="polite">
             {visibleExpenses.length} {visibleExpenses.length === 1 ? (view === 'pending' ? 'gasto pendiente' : 'gasto pagado') : (view === 'pending' ? 'gastos pendientes' : 'gastos pagados')} · {moneyFormatter.format(total / 100)}
           </div>
@@ -316,31 +368,35 @@ export default function App() {
         <section className="go-surface" id="expense-panel" role="tabpanel" aria-labelledby={`tab-${person.toLowerCase()}`}>
           {visibleExpenses.length ? (
             <div className="go-table-scroll">
-              {view === 'pending' ? <table><thead><tr><th scope="col">Descripción</th><th scope="col">Importe</th><th scope="col">Vencimiento</th><th scope="col">Correo</th><th scope="col">Acciones</th></tr></thead>
+              {view === 'pending' ? <table><thead><tr><th scope="col">Descripción</th><th scope="col">Importe</th><th scope="col">Vencimiento</th><th scope="col">Recordatorios</th><th scope="col">Acciones</th></tr></thead>
                 <tbody>{pending.map(item => (
                   <tr key={item.id}>
-                    <td className="go-description">{item.description}</td>
+                    <td className="go-description">{item.description}{item.monthly && <small className="go-expense-meta">Repite cada mes</small>}</td>
                     <td className="go-amount">{moneyFormatter.format(item.cents / 100)}</td>
                     <td className="go-date">{formatDate(item.dueDate)}</td>
-                    <td className={`go-email-cell ${item.email ? '' : 'go-email-empty'}`}><span className="go-mobile-label">Correo: </span>{item.email || 'Sin correo'}</td>
+                    <td className="go-email-cell"><ExpenseReminders expense={item} /></td>
                     <td><div className="go-actions">
                       <button className="go-icon-btn go-edit" type="button" title="Editar gasto" aria-label={`Editar ${item.description}`} onClick={() => openEdit(item)}>✎</button>
                       <button className="go-icon-btn go-pay" type="button" title="Marcar como pagado" aria-label={`Marcar ${item.description} como pagado`} onClick={() => ask('pay', item.id)}>✓</button>
                       <button className="go-icon-btn go-discard" type="button" title="Descartar gasto" aria-label={`Descartar ${item.description}`} onClick={() => ask('discard', item.id)}>×</button>
                     </div></td>
                   </tr>
-                ))}</tbody></table> : <table className="go-history-table"><thead><tr><th scope="col">Descripción</th><th scope="col">Importe</th><th scope="col">Vencimiento</th><th scope="col">Pagado</th></tr></thead>
-                <tbody>{paid.map(item => (
+                ))}</tbody></table> : <table className="go-history-table"><thead><tr><th scope="col">Descripción</th><th scope="col">Importe</th><th scope="col">Pagado</th><th scope="col">Recordatorios</th><th scope="col">Acciones</th></tr></thead>
+                <tbody>{visibleExpenses.map(item => (
                   <tr key={item.id}>
                     <td className="go-description">{item.description}</td>
                     <td className="go-amount">{moneyFormatter.format(item.cents / 100)}</td>
-                    <td className="go-date">{formatDate(item.dueDate)}</td>
-                    <td className="go-date"><span className="go-mobile-label">Pagado: </span>{item.paidAt ? dateTimeFormatter.format(new Date(item.paidAt)) : 'Sin fecha'}</td>
+                    <td className="go-date"><span className="go-mobile-label">Pagado: </span>{item.paidAt ? dateTimeFormatter.format(new Date(item.paidAt)) : 'Sin fecha'}<small className="go-expense-meta">Vencimiento: {formatDate(item.dueDate)}</small></td>
+                    <td className="go-email-cell"><ExpenseReminders expense={item} /></td>
+                    <td><div className="go-actions">
+                      <button className="go-icon-btn go-edit" type="button" title="Deshacer pago" aria-label={`Deshacer pago de ${item.description}`} onClick={() => ask('unpay', item.id)}>↶</button>
+                      {item.monthly && <button className="go-icon-btn" type="button" title="Detener repetición" aria-label={`Detener repetición de ${item.description}`} onClick={() => ask('stop-repeating', item.id)}>■</button>}
+                    </div></td>
                   </tr>
                 ))}</tbody></table>}
             </div>
           ) : (
-            <div className="go-empty"><div className="go-empty-icon" aria-hidden="true">✓</div><h2>{view === 'pending' ? 'No hay gastos pendientes' : 'Todavía no hay pagos'}</h2><p>{view === 'pending' ? 'Agregá un gasto para empezar.' : 'Los gastos pagados aparecerán acá.'}</p></div>
+            <div className="go-empty"><div className="go-empty-icon" aria-hidden="true">✓</div><h2>{view === 'pending' ? 'No hay gastos pendientes' : historyMonth ? 'No hay pagos en este mes' : 'Todavía no hay pagos'}</h2></div>
           )}
         </section>
         <p className="go-storage-note">Los gastos se guardan en la base de datos de la app.</p>
@@ -372,6 +428,7 @@ export default function App() {
               <p id="go-date-error" className="go-error" role="alert">{errors.date}</p>
             </div>
             {dueDate && !unknownDate && <div className="go-reminder-panel">
+              <label className="go-check-row go-reminder-choice"><input type="checkbox" checked={monthly} onChange={event => setMonthly(event.target.checked)} /><span><strong>Repetir cada mes</strong><small>Al vencer se programará el próximo gasto. Para detener la repetición, editá el más reciente.</small></span></label>
               <label className="go-check-row go-reminder-choice"><input type="checkbox" checked={useEmail} onChange={event => { setUseEmail(event.target.checked); if (!event.target.checked) setEmail('') }} /><span><strong>Recordatorios por correo</strong><small>2 días antes, 1 día antes y al vencer.</small></span></label>
               {useEmail && <div className="go-field go-email-field">
                 <label className="go-field-label" htmlFor="go-email">Correo electrónico</label>
@@ -389,10 +446,8 @@ export default function App() {
       </dialog>
 
       <dialog ref={confirmDialog} className="go-dialog" aria-labelledby="go-confirm-title" aria-describedby="go-confirm-text" onClose={() => setAction(null)} onClick={event => { if (event.target === event.currentTarget) closeConfirm() }}>
-        <div className="go-dialog-content"><div className="go-dialog-head"><h2 id="go-confirm-title">{action?.kind === 'pay' ? '¿Marcar como pagado?' : '¿Descartar gasto?'}</h2><button className="go-close" type="button" aria-label="Cerrar" onClick={closeConfirm}>×</button></div>
-          <p className="go-confirm-text" id="go-confirm-text">{selectedExpense && (action?.kind === 'pay'
-            ? `“${selectedExpense.description}” (${moneyFormatter.format(selectedExpense.cents / 100)}) pasará al historial y no se enviarán más avisos.`
-            : `Se eliminará “${selectedExpense.description}” (${moneyFormatter.format(selectedExpense.cents / 100)}) definitivamente.`)}</p>
+        <div className="go-dialog-content"><div className="go-dialog-head"><h2 id="go-confirm-title">{action && confirmation[action.kind].title}</h2><button className="go-close" type="button" aria-label="Cerrar" onClick={closeConfirm}>×</button></div>
+          <p className="go-confirm-text" id="go-confirm-text">{selectedExpense && action && `“${selectedExpense.description}” (${moneyFormatter.format(selectedExpense.cents / 100)}). ${confirmation[action.kind].detail}`}</p>
           <div className="go-dialog-actions"><button className="go-secondary" type="button" disabled={working} onClick={closeConfirm}>No, cancelar</button><button className={`go-primary ${action?.kind === 'discard' ? 'go-danger' : ''}`} type="button" disabled={working} onClick={confirm}>{working ? 'Guardando…' : 'Sí, confirmar'}</button></div>
         </div>
       </dialog>

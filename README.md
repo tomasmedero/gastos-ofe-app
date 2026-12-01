@@ -1,4 +1,14 @@
-# React + TypeScript + Vite
+# Gastos-Ofe
+
+## Publicación desde GitHub
+
+GitHub Actions verifica el frontend y el Worker en los pull requests. En `main`, después de las verificaciones y pruebas, aplica las migraciones de D1, publica el Worker y sube el frontend a Cloudflare Pages.
+
+Para habilitar la publicación, agregá `CLOUDFLARE_API_TOKEN` a los secretos de GitHub Actions. Usá un token limitado a la cuenta de Gastos-Ofe con permiso de escritura para Workers Scripts, D1 y Cloudflare Pages. Después podés ejecutar **Verificar y desplegar** desde la pestaña **Actions**.
+
+Las credenciales de Gmail y la clave de la app se administran en los secretos del Worker.
+
+## React + TypeScript + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 

@@ -74,6 +74,16 @@ html, body, #root { margin: 0; min-width: 320px; }
 .go-tab { border: 0; background: transparent; color: var(--tab-text); padding: 10px 20px; min-width: 110px; min-height: 42px; border-radius: 9px; font-weight: 700; }
 .go-tab[aria-selected="true"] { background: var(--surface); color: var(--navy); box-shadow: 0 2px 6px var(--shadow); }
 .go-summary { color: var(--summary); font-size: .92rem; font-weight: 600; text-align: right; }
+.go-month-filter { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--summary); font-size: .92rem; }
+.go-month-filter select { max-width: 100%; min-height: 42px; padding: 7px 10px; border: 1px solid var(--input-border); border-radius: 8px; background: var(--input-bg); color: var(--text); font: inherit; }
+.go-expense-meta, .go-reminders small { display: block; margin-top: 4px; color: var(--muted); font-weight: 400; }
+.go-reminders summary { cursor: pointer; overflow-wrap: anywhere; }
+.go-reminders ul { list-style: none; padding: 0; margin: 8px 0 0; }
+.go-reminders li { padding-block: 5px; }
+.go-reminders li + li { border-top: 1px solid var(--divider); }
+.go-reminders [data-status="sent"] strong { color: var(--pay-text); }
+.go-reminders [data-status="failed"] strong { color: var(--error); }
+.go-reminder-choice + .go-reminder-choice { margin-top: 8px; }
 .go-surface { background: var(--surface); border: 1px solid var(--border); border-radius: 17px; box-shadow: 0 8px 32px var(--shadow); overflow: hidden; }
 .go-table-scroll { overflow-x: auto; }
 .go-surface table { width: 100%; min-width: 900px; border-collapse: collapse; table-layout: fixed; }
@@ -83,11 +93,8 @@ html, body, #root { margin: 0; min-width: 320px; }
 .go-surface th:nth-child(3) { width: 16%; }
 .go-surface th:nth-child(4) { width: 24%; }
 .go-surface th:nth-child(5) { width: 20%; text-align: right; }
-.go-history-table { min-width: 680px !important; }
-.go-history-table th:nth-child(1) { width: 35%; }
-.go-history-table th:nth-child(2) { width: 20%; }
-.go-history-table th:nth-child(3) { width: 20%; }
-.go-history-table th:nth-child(4) { width: 25%; text-align: left; }
+.go-history-table th:nth-child(3) { width: 21%; }
+.go-history-table th:nth-child(5) { width: 15%; }
 .go-surface td { padding: 19px 22px; border-top: 1px solid var(--divider); vertical-align: middle; }
 .go-description { font-weight: 650; overflow-wrap: anywhere; }
 .go-amount { font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }

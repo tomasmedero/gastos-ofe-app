@@ -6,7 +6,8 @@
       "deploy": "wrangler deploy",
       "db:local": "wrangler d1 migrations apply gastos-ofe --local",
       "db:remote": "wrangler d1 migrations apply gastos-ofe --remote",
-      "check": "tsc --noEmit"
+      "check": "tsc --noEmit",
+      "test": "node --experimental-strip-types --test"
     },
     "devDependencies": {
       "@cloudflare/workers-types": "^5.20260926.1",

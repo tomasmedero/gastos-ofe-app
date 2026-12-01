@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="es-AR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Privacidad · Gastos-Ofe</title>
+    <style>
+      body { max-width: 44rem; margin: 3rem auto; padding: 0 1.25rem; font: 1rem/1.6 system-ui, sans-serif; color: #182b43; background: #edf3f7; }
+      h1, h2 { line-height: 1.2; }
+      a { color: #046a65; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p><a href="/">Volver a Gastos-Ofe</a></p>
+      <h1>Privacidad de Gastos-Ofe</h1>
+      <p>Gastos-Ofe es una app de uso personal para registrar gastos, guardar el historial de pagos y enviar recordatorios de vencimiento por correo.</p>
+      <h2>Datos de la app</h2>
+      <p>La app guarda en Cloudflare D1 la persona a la que corresponde cada gasto, su descripción, importe, fechas y estado. Si activás los recordatorios para un gasto, también guarda la dirección de destino y el estado de los avisos. Los intentos fallidos de acceso se agrupan mediante una huella derivada de la dirección IP.</p>
+      <h2>Uso de Gmail</h2>
+      <p>La cuenta de Google autorizada por el administrador se utiliza para enviar los recordatorios mediante la API de Gmail. El permiso de envío no da acceso a la bandeja de entrada ni a los contactos. Google procesa el correo de destino y el contenido del recordatorio, que incluye la descripción, el importe y el vencimiento del gasto. Las credenciales de Gmail se guardan como secretos del servidor en Cloudflare.</p>
+      <p>El uso de los datos recibidos de las API de Google cumple con la <a href="https://developers.google.com/terms/api-services-user-data-policy">Política de Datos de Usuario de los Servicios de API de Google</a>, incluidos sus requisitos de uso limitado.</p>
+      <h2>Control de tus datos</h2>
+      <p>Podés quitar el correo de un gasto pendiente para dejar de recibir sus avisos o descartar ese gasto desde la app. Para solicitar la eliminación de registros del historial, contactá al administrador de Gastos-Ofe. El titular de la cuenta remitente puede retirar la autorización de Gmail desde <a href="https://myaccount.google.com/connections">las conexiones de su cuenta de Google</a>.</p>
+    </main>
+  </body>
+</html>

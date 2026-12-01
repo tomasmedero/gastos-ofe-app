@@ -1,0 +1,55 @@
+name: Verificar y desplegar
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gastos-ofe-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            worker/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix worker
+      - run: npm run lint
+      - run: npm run check --prefix worker
+      - run: npm test --prefix worker
+      - run: npm run build
+      - name: Aplicar migraciones y publicar
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: '66980e3b14f91c450efa5dff37813e34'
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::Configurá CLOUDFLARE_API_TOKEN en los secretos de GitHub Actions para habilitar la publicación."
+            exit 0
+          fi
+          latest_sha="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$GITHUB_SHA" != "$latest_sha" ]; then
+            echo "Hay un commit más reciente en main."
+            exit 0
+          fi
+          npm run db:remote --prefix worker
+          npm run deploy --prefix worker
+          node worker/node_modules/wrangler/bin/wrangler.js pages deploy dist --project-name gastos-ofe --branch main
