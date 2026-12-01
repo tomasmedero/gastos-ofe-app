@@ -84,6 +84,8 @@ html, body, #root { margin: 0; min-width: 320px; }
 .go-reminders [data-status="sent"] strong { color: var(--pay-text); }
 .go-reminders [data-status="failed"] strong { color: var(--error); }
 .go-reminder-choice + .go-reminder-choice { margin-top: 8px; }
+.go-add-body > .go-reminder-choice { margin-bottom: 12px; }
+.go-add-body > .go-date-group + .go-field { margin-top: 12px; }
 .go-surface { background: var(--surface); border: 1px solid var(--border); border-radius: 17px; box-shadow: 0 8px 32px var(--shadow); overflow: hidden; }
 .go-table-scroll { overflow-x: auto; }
 .go-surface table { width: 100%; min-width: 900px; border-collapse: collapse; table-layout: fixed; }

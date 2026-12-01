@@ -7,8 +7,9 @@ type Expense = {
   id: string
   person: Person
   description: string
-  cents: number
+  cents: number | null
   dueDate: string | null
+  estimatedDate?: string | null
   email: string | null
   status: 'pending' | 'paid'
   createdAt: string
@@ -18,7 +19,7 @@ type Expense = {
 }
 type Reminder = { daysBefore: number; date: string; status: 'scheduled' | 'sent' | 'failed' | 'elapsed' | 'cancelled'; lastAttemptAt: string | null }
 type Action = { id: string; kind: 'pay' | 'unpay' | 'discard' | 'stop-repeating' }
-type FieldErrors = Partial<Record<'description' | 'amount' | 'date' | 'email', string>>
+type FieldErrors = Partial<Record<'description' | 'amount' | 'date' | 'estimate' | 'email', string>>
 interface InstallPromptEvent extends Event {
   prompt(): Promise<void>
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
@@ -114,6 +115,10 @@ function formatDate(value: string | null): string {
   return value ? dateFormatter.format(new Date(`${value}T00:00:00Z`)) : 'Sin fecha'
 }
 
+function formatAmount(cents: number | null) {
+  return cents === null ? 'Importe por confirmar' : moneyFormatter.format(cents / 100)
+}
+
 export default function App() {
   const [person, setPerson] = useState<Person>('Ofelia')
   const [view, setView] = useState<View>('pending')
@@ -133,6 +138,8 @@ export default function App() {
   const [unknownDate, setUnknownDate] = useState(false)
   const [useEmail, setUseEmail] = useState(false)
   const [monthly, setMonthly] = useState(false)
+  const [useEstimate, setUseEstimate] = useState(false)
+  const [estimatedDate, setEstimatedDate] = useState('')
   const [email, setEmail] = useState('')
   const [errors, setErrors] = useState<FieldErrors>({})
   const [action, setAction] = useState<Action | null>(null)
@@ -143,6 +150,7 @@ export default function App() {
   const descriptionInput = useRef<HTMLInputElement>(null)
   const amountInput = useRef<HTMLInputElement>(null)
   const dateInput = useRef<HTMLInputElement>(null)
+  const estimateInput = useRef<HTMLInputElement>(null)
   const emailInput = useRef<HTMLInputElement>(null)
   const tabRefs = useRef<Record<Person, HTMLButtonElement | null>>({ Ofelia: null, Andrea: null })
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -153,7 +161,8 @@ export default function App() {
     .sort((left, right) => (right.paidAt || '').localeCompare(left.paidAt || ''))
   const months = [...new Set(paid.map(item => paymentMonth(item.paidAt)).filter(Boolean))]
   const visibleExpenses = view === 'pending' ? pending : paid.filter(item => !historyMonth || paymentMonth(item.paidAt) === historyMonth)
-  const total = visibleExpenses.reduce((sum, item) => sum + item.cents, 0)
+  const total = visibleExpenses.reduce((sum, item) => sum + (item.cents ?? 0), 0)
+  const unknownAmounts = visibleExpenses.filter(item => item.cents === null).length
   const selectedExpense = expenses.find(item => item.id === action?.id)
 
   useEffect(() => {
@@ -222,6 +231,8 @@ export default function App() {
     setUnknownDate(false)
     setUseEmail(false)
     setMonthly(false)
+    setUseEstimate(false)
+    setEstimatedDate('')
     setEmail('')
     setErrors({})
     addDialog.current?.showModal()
@@ -232,11 +243,13 @@ export default function App() {
     setEditingId(item.id)
     setFormPerson(item.person)
     setDescription(item.description)
-    setAmount(formatInput((item.cents / 100).toFixed(2).replace('.', ',')))
+    setAmount(item.cents === null ? '' : formatInput((item.cents / 100).toFixed(2).replace('.', ',')))
     setDueDate(item.dueDate || '')
-    setUnknownDate(!item.dueDate)
+    setUnknownDate(!item.dueDate && !item.estimatedDate)
     setUseEmail(Boolean(item.email))
     setMonthly(Boolean(item.monthly))
+    setUseEstimate(Boolean(item.estimatedDate))
+    setEstimatedDate(item.estimatedDate ?? '')
     setEmail(item.email || '')
     setErrors({})
     addDialog.current?.showModal()
@@ -248,25 +261,28 @@ export default function App() {
     if (working) return
     const cleanDescription = description.trim()
     const cents = parseCents(amount)
-    const cleanEmail = dueDate && !unknownDate && useEmail ? email.trim() : ''
+    const confirmedDate = !unknownDate ? dueDate || null : null
+    const estimate = useEstimate ? estimatedDate || null : null
+    const reminderEnabled = Boolean(confirmedDate || estimate) && useEmail
+    const cleanEmail = reminderEnabled ? email.trim() : ''
     const nextErrors: FieldErrors = {}
     if (!cleanDescription) nextErrors.description = 'Ingresá una descripción.'
-    if (cents === null) nextErrors.amount = 'Ingresá un importe mayor a cero.'
-    if (!unknownDate && !dueDate) nextErrors.date = 'Elegí una fecha o marcá que no la sabés.'
-    if (dueDate && !unknownDate && useEmail && !cleanEmail) nextErrors.email = 'Ingresá un correo o desmarcá esta opción.'
+    if (cents === null && (!useEstimate || amount !== '')) nextErrors.amount = 'Ingresá un importe mayor a cero.'
+    if (!useEstimate && ((!unknownDate && !dueDate) || (monthly && !confirmedDate))) nextErrors.date = 'Elegí una fecha de vencimiento o usá una fecha aproximada para la repetición mensual.'
+    if (useEstimate && !estimate) nextErrors.estimate = 'Elegí una fecha aproximada para programar los avisos.'
+    if (reminderEnabled && !cleanEmail) nextErrors.email = 'Ingresá un correo o desmarcá esta opción.'
     else if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) nextErrors.email = 'Ingresá un correo válido.'
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length) {
-      const first = nextErrors.description ? descriptionInput : nextErrors.amount ? amountInput : nextErrors.date ? dateInput : emailInput
+      const first = nextErrors.description ? descriptionInput : nextErrors.amount ? amountInput : nextErrors.date ? dateInput : nextErrors.estimate ? estimateInput : emailInput
       first.current?.focus()
       return
     }
-    if (!cleanDescription || cents === null) return
     setWorking(true)
     try {
       const item = await api<Expense>(token, editingId ? `/api/expenses/${editingId}` : '/api/expenses', {
         method: editingId ? 'PATCH' : 'POST',
-        body: JSON.stringify({ person: formPerson, description: cleanDescription, cents, dueDate: unknownDate ? null : dueDate, email: cleanEmail, monthly: monthly && !unknownDate && Boolean(dueDate) }),
+        body: JSON.stringify({ person: formPerson, description: cleanDescription, cents, dueDate: confirmedDate, estimatedDate: estimate, email: cleanEmail, monthly }),
       })
       setExpenses(previous => editingId ? previous.map(existing => existing.id === item.id ? item : existing) : [item, ...previous])
       addDialog.current?.close()
@@ -279,6 +295,13 @@ export default function App() {
   }
 
   function ask(kind: Action['kind'], id: string) {
+    const item = expenses.find(expense => expense.id === id)
+    if (kind === 'pay' && item?.cents === null) {
+      openEdit(item)
+      setErrors({ amount: 'Completá el importe y guardá para registrar el pago.' })
+      amountInput.current?.focus()
+      return
+    }
     setAction({ kind, id })
     confirmDialog.current?.showModal()
   }
@@ -294,8 +317,14 @@ export default function App() {
     try {
       const { kind, id } = action
       if (kind !== 'discard') {
-        const updatedExpense = await api<Expense>(token, `/api/expenses/${id}/${kind}`, { method: 'PATCH' })
-        setExpenses(previous => previous.map(item => item.id === id ? updatedExpense : item))
+        const { nextExpense, ...updatedExpense } = await api<Expense & { nextExpense?: Expense | null }>(token, `/api/expenses/${id}/${kind}`, { method: 'PATCH' })
+        setExpenses(previous => {
+          const updated = previous.map(item => item.id === id ? updatedExpense : item)
+          return nextExpense ? [nextExpense, ...updated.filter(item => item.id !== nextExpense.id)] : updated
+        })
+        closeConfirm()
+        flash(nextExpense ? 'Pago registrado. Se creó el gasto del próximo mes.' : confirmation[kind].done)
+        return
       } else {
         await api(token, `/api/expenses/${id}`, { method: 'DELETE' })
         setExpenses(previous => previous.filter(item => item.id !== id))
@@ -363,6 +392,7 @@ export default function App() {
           </label>}
           <div className="go-summary" aria-live="polite">
             {visibleExpenses.length} {visibleExpenses.length === 1 ? (view === 'pending' ? 'gasto pendiente' : 'gasto pagado') : (view === 'pending' ? 'gastos pendientes' : 'gastos pagados')} · {moneyFormatter.format(total / 100)}
+            {unknownAmounts > 0 && <small className="go-expense-meta">{unknownAmounts} {unknownAmounts === 1 ? 'importe por confirmar' : 'importes por confirmar'}</small>}
           </div>
         </div>
         <section className="go-surface" id="expense-panel" role="tabpanel" aria-labelledby={`tab-${person.toLowerCase()}`}>
@@ -371,9 +401,9 @@ export default function App() {
               {view === 'pending' ? <table><thead><tr><th scope="col">Descripción</th><th scope="col">Importe</th><th scope="col">Vencimiento</th><th scope="col">Recordatorios</th><th scope="col">Acciones</th></tr></thead>
                 <tbody>{pending.map(item => (
                   <tr key={item.id}>
-                    <td className="go-description">{item.description}{item.monthly && <small className="go-expense-meta">Repite cada mes</small>}</td>
-                    <td className="go-amount">{moneyFormatter.format(item.cents / 100)}</td>
-                    <td className="go-date">{formatDate(item.dueDate)}</td>
+                    <td className="go-description">{item.description}{item.estimatedDate && <small className="go-expense-meta">{monthFormatter.format(new Date(item.estimatedDate + 'T00:00:00Z'))}</small>}{item.monthly && <small className="go-expense-meta">{item.estimatedDate ? 'Genera el próximo al pagar' : 'Repite cada mes'}</small>}</td>
+                    <td className="go-amount">{formatAmount(item.cents)}</td>
+                    <td className="go-date">{item.dueDate ? formatDate(item.dueDate) : item.estimatedDate ? <><span>Vencimiento por confirmar</span><small className="go-expense-meta">Estimado: {formatDate(item.estimatedDate)}</small></> : 'Sin fecha'}</td>
                     <td className="go-email-cell"><ExpenseReminders expense={item} /></td>
                     <td><div className="go-actions">
                       <button className="go-icon-btn go-edit" type="button" title="Editar gasto" aria-label={`Editar ${item.description}`} onClick={() => openEdit(item)}>✎</button>
@@ -384,8 +414,8 @@ export default function App() {
                 ))}</tbody></table> : <table className="go-history-table"><thead><tr><th scope="col">Descripción</th><th scope="col">Importe</th><th scope="col">Pagado</th><th scope="col">Recordatorios</th><th scope="col">Acciones</th></tr></thead>
                 <tbody>{visibleExpenses.map(item => (
                   <tr key={item.id}>
-                    <td className="go-description">{item.description}</td>
-                    <td className="go-amount">{moneyFormatter.format(item.cents / 100)}</td>
+                    <td className="go-description">{item.description}{item.estimatedDate && <small className="go-expense-meta">{monthFormatter.format(new Date(item.estimatedDate + 'T00:00:00Z'))}</small>}</td>
+                    <td className="go-amount">{formatAmount(item.cents)}</td>
                     <td className="go-date"><span className="go-mobile-label">Pagado: </span>{item.paidAt ? dateTimeFormatter.format(new Date(item.paidAt)) : 'Sin fecha'}<small className="go-expense-meta">Vencimiento: {formatDate(item.dueDate)}</small></td>
                     <td className="go-email-cell"><ExpenseReminders expense={item} /></td>
                     <td><div className="go-actions">
@@ -416,20 +446,26 @@ export default function App() {
               <input ref={descriptionInput} id="go-description" type="text" value={description} maxLength={120} autoComplete="off" placeholder="Ej.: Internet" aria-invalid={Boolean(errors.description)} aria-describedby="go-description-error" onChange={event => setDescription(event.target.value)} />
               <p id="go-description-error" className="go-error" role="alert">{errors.description}</p>
             </div>
+            <label className="go-check-row go-reminder-choice"><input type="checkbox" checked={monthly} onChange={event => setMonthly(event.target.checked)} /><span><strong>Repetir cada mes</strong><small>{useEstimate ? 'Al pagar se crea el próximo mes con el importe y el vencimiento por confirmar.' : 'Al vencer se crea el próximo gasto con el mismo importe.'}</small></span></label>
+            {(monthly || useEstimate) && <label className="go-check-row go-reminder-choice"><input type="checkbox" checked={useEstimate} onChange={event => { setUseEstimate(event.target.checked); if (event.target.checked) setUnknownDate(false) }} /><span><strong>Usar fecha aproximada e importe variable</strong><small>Podés completar el importe y el vencimiento cuando llegue la factura.</small></span></label>}
             <div className="go-field go-amount-field">
-              <label className="go-field-label" htmlFor="go-amount">Importe</label>
+              <label className="go-field-label" htmlFor="go-amount">{useEstimate ? 'Importe (si lo sabés)' : 'Importe'}</label>
               <div className="go-money"><span aria-hidden="true">$</span><input ref={amountInput} id="go-amount" type="text" value={amount} inputMode="decimal" autoComplete="off" placeholder="0,00" aria-invalid={Boolean(errors.amount)} aria-describedby="go-amount-error" onChange={event => setAmount(formatInput(event.target.value))} /></div>
               <p id="go-amount-error" className="go-error" role="alert">{errors.amount}</p>
             </div>
             <div className="go-field go-date-group">
-              <label className="go-field-label" htmlFor="go-date">Vencimiento</label>
-              <input ref={dateInput} id="go-date" type="date" value={dueDate} disabled={unknownDate} aria-invalid={Boolean(errors.date)} aria-describedby="go-date-error" onChange={event => { setDueDate(event.target.value); if (!event.target.value) { setUseEmail(false); setEmail('') } }} />
-              <label className="go-check-row"><input type="checkbox" checked={unknownDate} onChange={event => { setUnknownDate(event.target.checked); if (event.target.checked) { setDueDate(''); setUseEmail(false); setEmail('') } }} /><span>No sé la fecha de vencimiento</span></label>
+              <label className="go-field-label" htmlFor="go-date">{useEstimate ? 'Vencimiento confirmado (opcional)' : 'Vencimiento'}</label>
+              <input ref={dateInput} id="go-date" type="date" value={dueDate} disabled={unknownDate && !useEstimate} aria-invalid={Boolean(errors.date)} aria-describedby="go-date-error" onChange={event => { setDueDate(event.target.value); if (!event.target.value && !useEstimate) { setUseEmail(false); setEmail('') } }} />
+              {!useEstimate && <label className="go-check-row"><input type="checkbox" checked={unknownDate} onChange={event => { setUnknownDate(event.target.checked); if (event.target.checked) { setDueDate(''); setUseEmail(false); setEmail('') } }} /><span>No sé la fecha de vencimiento</span></label>}
               <p id="go-date-error" className="go-error" role="alert">{errors.date}</p>
             </div>
-            {dueDate && !unknownDate && <div className="go-reminder-panel">
-              <label className="go-check-row go-reminder-choice"><input type="checkbox" checked={monthly} onChange={event => setMonthly(event.target.checked)} /><span><strong>Repetir cada mes</strong><small>Al vencer se programará el próximo gasto. Para detener la repetición, editá el más reciente.</small></span></label>
-              <label className="go-check-row go-reminder-choice"><input type="checkbox" checked={useEmail} onChange={event => { setUseEmail(event.target.checked); if (!event.target.checked) setEmail('') }} /><span><strong>Recordatorios por correo</strong><small>2 días antes, 1 día antes y al vencer.</small></span></label>
+            {useEstimate && <div className="go-field">
+              <label className="go-field-label" htmlFor="go-estimate">Fecha aproximada</label>
+              <input ref={estimateInput} id="go-estimate" type="date" value={estimatedDate} aria-invalid={Boolean(errors.estimate)} aria-describedby="go-estimate-error" onChange={event => setEstimatedDate(event.target.value)} />
+              <p id="go-estimate-error" className="go-error" role="alert">{errors.estimate}</p>
+            </div>}
+            {((dueDate && !unknownDate) || useEstimate) && <div className="go-reminder-panel">
+              <label className="go-check-row go-reminder-choice"><input type="checkbox" checked={useEmail} onChange={event => { setUseEmail(event.target.checked); if (!event.target.checked) setEmail('') }} /><span><strong>Recordatorios por correo</strong><small>{useEstimate ? 'Dos días antes, un día antes y el día estimado si aún falta confirmar el vencimiento.' : '2 días antes, 1 día antes y al vencer.'}</small></span></label>
               {useEmail && <div className="go-field go-email-field">
                 <label className="go-field-label" htmlFor="go-email">Correo electrónico</label>
                 <input ref={emailInput} id="go-email" type="email" inputMode="email" autoComplete="email" value={email} placeholder="nombre@ejemplo.com" aria-invalid={Boolean(errors.email)} aria-describedby="go-email-hint go-email-error" onChange={event => setEmail(event.target.value)} />
@@ -447,7 +483,7 @@ export default function App() {
 
       <dialog ref={confirmDialog} className="go-dialog" aria-labelledby="go-confirm-title" aria-describedby="go-confirm-text" onClose={() => setAction(null)} onClick={event => { if (event.target === event.currentTarget) closeConfirm() }}>
         <div className="go-dialog-content"><div className="go-dialog-head"><h2 id="go-confirm-title">{action && confirmation[action.kind].title}</h2><button className="go-close" type="button" aria-label="Cerrar" onClick={closeConfirm}>×</button></div>
-          <p className="go-confirm-text" id="go-confirm-text">{selectedExpense && action && `“${selectedExpense.description}” (${moneyFormatter.format(selectedExpense.cents / 100)}). ${confirmation[action.kind].detail}`}</p>
+          <p className="go-confirm-text" id="go-confirm-text">{selectedExpense && action && `“${selectedExpense.description}” (${formatAmount(selectedExpense.cents)}). ${confirmation[action.kind].detail}${action.kind === 'pay' && selectedExpense.monthly && selectedExpense.estimatedDate ? ' Se creará el gasto del mes siguiente.' : ''}`}</p>
           <div className="go-dialog-actions"><button className="go-secondary" type="button" disabled={working} onClick={closeConfirm}>No, cancelar</button><button className={`go-primary ${action?.kind === 'discard' ? 'go-danger' : ''}`} type="button" disabled={working} onClick={confirm}>{working ? 'Guardando…' : 'Sí, confirmar'}</button></div>
         </div>
       </dialog>

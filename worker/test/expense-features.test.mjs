@@ -41,6 +41,30 @@ function database(t) {
   }
 }
 
+test('the estimate migration preserves existing payments, reminders and their foreign key', () => {
+  const sqlite = new DatabaseSync(':memory:')
+  try {
+    const migrations = new URL('../migrations/', import.meta.url)
+    for (const name of readdirSync(migrations).sort().filter(name => name < '0005')) {
+      sqlite.exec(readFileSync(new URL(name, migrations), 'utf8'))
+    }
+    sqlite.exec(`
+      INSERT INTO expenses (id, person, description, cents, due_date, status, created_at, paid_at)
+      VALUES ('old', 'Ofelia', 'Luz anterior', 1200, '2026-10-10', 'paid', '2026-10-01', '2026-10-10');
+      INSERT INTO reminders (expense_id, due_date, days_before, status, sent_at)
+      VALUES ('old', '2026-10-10', 1, 'sent', '2026-10-09');
+    `)
+    sqlite.exec(readFileSync(new URL('0005_estimated_expenses.sql', migrations), 'utf8'))
+    assert.equal(sqlite.prepare('SELECT cents FROM expenses WHERE id = ?').get('old').cents, 1200)
+    assert.equal(sqlite.prepare('SELECT status FROM reminders WHERE expense_id = ?').get('old').status, 'sent')
+    assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(), [])
+    sqlite.exec("DELETE FROM expenses WHERE id = 'old'")
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS total FROM reminders').get().total, 0)
+  } finally {
+    sqlite.close()
+  }
+})
+
 function setup(t) {
   const env = {
     DB: database(t), APP_TOKEN: 'local-test-key', ALLOWED_ORIGINS: '',
@@ -97,4 +121,41 @@ test('a failed reminder can recover and undoing a payment preserves sent reminde
   assert.equal(reopened.paidAt, null)
   await runReminders(env, new Date('2026-10-10T16:00:00Z'))
   assert.equal(sendCalls, 2)
+})
+
+test('variable monthly expenses wait for payment, then create only the next estimate', async t => {
+  const { env, request, create } = setup(t)
+  const fields = { person: 'Ofelia', description: 'Luz', cents: null, dueDate: null, estimatedDate: '2026-10-31', monthly: true, email: 'recipient@example.test' }
+  const expense = await create(fields)
+  const path = '/' + expense.id
+  assert.equal(expense.cents, null)
+  assert.equal(expense.dueDate, null)
+  assert.equal(expense.reminders[0].date, '2026-10-29')
+  await generateRecurringExpenses(env, new Date('2026-11-03T14:00:00Z'))
+  assert.equal((await (await request('GET')).json()).length, 1)
+  assert.equal((await request('PATCH', path + '/pay')).status, 400)
+
+  let sentMessage
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).includes('oauth2.googleapis.com')) return Response.json({ access_token: 'stub' })
+    const mime = Buffer.from(JSON.parse(init.body).raw, 'base64url').toString()
+    const plainBody = mime.match(/Content-Type: text\/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n([\s\S]+?)\r\n--/)[1]
+    sentMessage = Buffer.from(plainBody, 'base64').toString()
+    return Response.json({ id: 'stub-message' })
+  })
+  await runReminders(env, new Date('2026-10-29T14:00:00Z'))
+  assert.match(sentMessage, /Se acerca la fecha estimada/)
+  assert.match(sentMessage, /Completá el importe y la fecha de vencimiento/)
+  assert.equal((await request('PATCH', path, { ...fields, cents: 1200, dueDate: '2026-10-30' })).status, 200)
+  const paidResponse = await request('PATCH', path + '/pay')
+  assert.equal(paidResponse.status, 200)
+  const paid = await paidResponse.json()
+  assert.equal(paid.nextExpense.estimatedDate, '2026-11-30')
+  assert.equal(paid.nextExpense.cents, null)
+  assert.equal(paid.nextExpense.dueDate, null)
+  assert.equal(paid.nextExpense.monthly, true)
+  assert.equal(paid.nextExpense.email, fields.email)
+  assert.equal((await request('PATCH', path + '/unpay')).status, 200)
+  assert.equal((await request('PATCH', path + '/pay')).status, 200)
+  assert.equal((await (await request('GET')).json()).length, 2)
 })

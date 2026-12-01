@@ -14,8 +14,9 @@ type Expense = {
   id: string
   person: Person
   description: string
-  cents: number
+  cents: number | null
   dueDate: string | null
+  estimatedDate: string | null
   email: string | null
   status: Status
   createdAt: string
@@ -29,8 +30,9 @@ type ExpenseRow = {
   id: string
   person: Person
   description: string
-  cents: number
+  cents: number | null
   due_date: string | null
+  estimated_date: string | null
   email: string | null
   status: Status
   created_at: string
@@ -42,6 +44,7 @@ type NewExpense = {
   description?: unknown
   cents?: unknown
   dueDate?: unknown
+  estimatedDate?: unknown
   email?: unknown
   monthly?: unknown
 }
@@ -148,21 +151,29 @@ function parseExpense(input: NewExpense): Omit<Expense, 'id' | 'status' | 'creat
   const description = typeof input.description === 'string' ? input.description.trim() : ''
   const cents = input.cents
   const dueDate = input.dueDate === null ? null : input.dueDate
+  const estimatedDate = input.estimatedDate ?? null
   const email = typeof input.email === 'string' ? input.email.trim() : ''
   if (person !== 'Ofelia' && person !== 'Andrea') return null
   if (!description || description.length > 120) return null
-  if (!Number.isSafeInteger(cents) || typeof cents !== 'number' || cents <= 0) return null
+  if (cents !== null && (typeof cents !== 'number' || !Number.isSafeInteger(cents) || cents <= 0)) return null
+  if (estimatedDate !== null && !validDate(estimatedDate)) return null
+  if (cents === null && !estimatedDate) return null
   if (dueDate !== null && !validDate(dueDate)) return null
   if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) return null
   // Sin vencimiento no existen los hitos de 2 días, 1 día y día cero.
   if (input.monthly !== undefined && typeof input.monthly !== 'boolean') return null
-  if ((email || input.monthly) && !dueDate) return null
-  return { person, description, cents, dueDate, email: email || null, monthly: input.monthly === true }
+  if ((email || input.monthly) && !dueDate && !estimatedDate) return null
+  return { person, description, cents, dueDate, estimatedDate, email: email || null, monthly: input.monthly === true }
+}
+
+function reminderDate(row: ExpenseRow) {
+  return row.due_date ?? row.estimated_date
 }
 
 function toExpense(row: ExpenseRow, attempts: ReminderRow[] = [], today = localClock(new Date()).today): Expense {
-  const reminders: Reminder[] = row.email && row.due_date ? [2, 1, 0].map(daysBefore => {
-    const date = plusDays(row.due_date!, -daysBefore)
+  const dateForReminders = reminderDate(row)
+  const reminders: Reminder[] = row.email && dateForReminders ? [2, 1, 0].map(daysBefore => {
+    const date = plusDays(dateForReminders, -daysBefore)
     const attempt = attempts.find(item => item.days_before === daysBefore)
     let status: Reminder['status'] = 'scheduled'
     if (attempt?.status === 'sent') status = 'sent'
@@ -173,7 +184,7 @@ function toExpense(row: ExpenseRow, attempts: ReminderRow[] = [], today = localC
   }) : []
   return {
     id: row.id, person: row.person, description: row.description,
-    cents: row.cents, dueDate: row.due_date, email: row.email,
+    cents: row.cents, dueDate: row.due_date, estimatedDate: row.estimated_date, email: row.email,
     status: row.status, createdAt: row.created_at, paidAt: row.paid_at,
     monthly: row.recurrence_day !== null, reminders,
   }
@@ -182,7 +193,7 @@ function toExpense(row: ExpenseRow, attempts: ReminderRow[] = [], today = localC
 async function readExpense(env: Env, id: string): Promise<Expense> {
   const [expense, attempts] = await env.DB.batch([
     env.DB.prepare('SELECT * FROM expenses WHERE id = ?').bind(id),
-    env.DB.prepare('SELECT r.* FROM reminders r JOIN expenses e ON e.id = r.expense_id AND e.due_date = r.due_date WHERE e.id = ?').bind(id),
+    env.DB.prepare('SELECT r.* FROM reminders r JOIN expenses e ON e.id = r.expense_id AND COALESCE(e.due_date, e.estimated_date) = r.due_date WHERE e.id = ?').bind(id),
   ])
   return toExpense(expense.results[0] as ExpenseRow, attempts.results as ReminderRow[])
 }
@@ -207,7 +218,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
     if (pathname === '/api/expenses' && request.method === 'GET') {
       const [expenses, attempts] = await env.DB.batch([
         env.DB.prepare('SELECT * FROM expenses ORDER BY created_at DESC'),
-        env.DB.prepare('SELECT r.* FROM reminders r JOIN expenses e ON e.id = r.expense_id AND e.due_date = r.due_date'),
+        env.DB.prepare('SELECT r.* FROM reminders r JOIN expenses e ON e.id = r.expense_id AND COALESCE(e.due_date, e.estimated_date) = r.due_date'),
       ])
       const byExpense = new Map<string, ReminderRow[]>()
       for (const attempt of attempts.results as ReminderRow[]) {
@@ -226,10 +237,10 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
       const id = crypto.randomUUID()
       const createdAt = new Date().toISOString()
       await env.DB.prepare(`
-        INSERT INTO expenses (id, person, description, cents, due_date, email, status, created_at, recurrence_day)
-        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-      `).bind(id, input.person, input.description, input.cents, input.dueDate, input.email, createdAt,
-        input.monthly ? Number(input.dueDate!.slice(-2)) : null).run()
+        INSERT INTO expenses (id, person, description, cents, due_date, estimated_date, email, created_at, recurrence_day)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(id, input.person, input.description, input.cents, input.dueDate, input.estimatedDate, input.email, createdAt,
+        input.monthly ? Number((input.estimatedDate ?? input.dueDate)!.slice(-2)) : null).run()
       return json(await readExpense(env, id), 201, headers)
     }
     const match = /^\/api\/expenses\/([0-9a-f-]{36})(?:\/(pay|unpay|stop-repeating))?$/.exec(pathname)
@@ -241,16 +252,18 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
       const previous = await env.DB.prepare('SELECT * FROM expenses WHERE id = ? AND status = ?')
         .bind(match[1], 'pending').first<ExpenseRow>()
       if (!previous) return json({ error: 'Gasto pendiente no encontrado' }, 404, headers)
-      const recurrenceDay = input.dueDate && (body.monthly === undefined ? previous.recurrence_day !== null : input.monthly)
-        ? (previous.due_date === input.dueDate ? previous.recurrence_day : null) ?? Number(input.dueDate.slice(-2))
+      const anchor = input.estimatedDate ?? input.dueDate
+      const previousAnchor = previous.estimated_date ?? previous.due_date
+      const recurrenceDay = anchor && (body.monthly === undefined ? previous.recurrence_day !== null : input.monthly)
+        ? (previousAnchor === anchor ? previous.recurrence_day : null) ?? Number(anchor.slice(-2))
         : null
       const statements = [env.DB.prepare(`
-        UPDATE expenses SET person = ?, description = ?, cents = ?, due_date = ?, email = ?, recurrence_day = ?
-        WHERE id = ? AND status = 'pending' AND recurrence_day IS ? AND due_date IS ? AND email IS ?
-      `).bind(input.person, input.description, input.cents, input.dueDate, input.email, recurrenceDay, match[1],
-        previous.recurrence_day, previous.due_date, previous.email)]
+        UPDATE expenses SET person = ?, description = ?, cents = ?, due_date = ?, estimated_date = ?, email = ?, recurrence_day = ?
+        WHERE id = ? AND status = 'pending' AND recurrence_day IS ? AND due_date IS ? AND estimated_date IS ? AND email IS ?
+      `).bind(input.person, input.description, input.cents, input.dueDate, input.estimatedDate, input.email, recurrenceDay, match[1],
+        previous.recurrence_day, previous.due_date, previous.estimated_date, previous.email)]
       // Si cambia el calendario o destinatario, los hitos anteriores ya no aplican.
-      if (previous.due_date !== input.dueDate || previous.email !== input.email) {
+      if (reminderDate(previous) !== (input.dueDate ?? input.estimatedDate) || previous.email !== input.email) {
         statements.push(env.DB.prepare('DELETE FROM reminders WHERE expense_id = ? AND changes() > 0').bind(match[1]))
       }
       const [updated] = await env.DB.batch(statements)
@@ -263,10 +276,38 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
       if (!updated.meta.changes) return json({ error: 'Este gasto ya no tiene la repetición activa. Revisá la próxima cuota.' }, 409, headers)
       return json(await readExpense(env, match[1]), 200, headers)
     }
-    if (match?.[2] && request.method === 'PATCH') {
-      const paying = match[2] === 'pay'
-      const updated = await env.DB.prepare('UPDATE expenses SET status = ?, paid_at = ? WHERE id = ? AND status = ?')
-        .bind(paying ? 'paid' : 'pending', paying ? new Date().toISOString() : null, match[1], paying ? 'pending' : 'paid').run()
+    if (match?.[2] === 'pay' && request.method === 'PATCH') {
+      const row = await env.DB.prepare('SELECT * FROM expenses WHERE id = ? AND status = ?').bind(match[1], 'pending').first<ExpenseRow>()
+      if (!row) return json({ error: 'El gasto ya no está pendiente.' }, 409, headers)
+      if (row.cents === null) return json({ error: 'Completá el importe antes de marcar como pagado.' }, 400, headers)
+      const now = new Date().toISOString()
+      const changes = [env.DB.prepare(`
+        UPDATE expenses SET status = 'paid', paid_at = ?
+        WHERE id = ? AND status = 'pending' AND cents IS NOT NULL AND estimated_date IS ? AND recurrence_day IS ?
+      `).bind(now, row.id, row.estimated_date, row.recurrence_day)]
+      const nextId = crypto.randomUUID()
+      if (row.estimated_date && row.recurrence_day !== null) {
+        const nextDate = nextMonthlyDate(row.estimated_date, row.recurrence_day, row.estimated_date)
+        changes.push(
+          env.DB.prepare(`
+            INSERT INTO expenses (id, person, description, estimated_date, email, created_at, recurrence_day, generated_from)
+            SELECT ?, person, description, ?, email, ?, recurrence_day, id FROM expenses
+            WHERE id = ? AND changes() > 0
+            ON CONFLICT(generated_from) DO NOTHING
+          `).bind(nextId, nextDate, now, row.id),
+          env.DB.prepare(`
+            UPDATE expenses SET recurrence_day = NULL WHERE id = ? AND status = 'paid' AND paid_at = ?
+            AND EXISTS (SELECT 1 FROM expenses WHERE generated_from = ?)
+          `).bind(row.id, now, row.id),
+        )
+      }
+      const [paid, next] = await env.DB.batch(changes)
+      if (!paid.meta.changes) return json({ error: 'El gasto cambió. Actualizá la página e intentá nuevamente.' }, 409, headers)
+      return json({ ...await readExpense(env, row.id), nextExpense: next?.meta.changes ? await readExpense(env, nextId) : null }, 200, headers)
+    }
+    if (match?.[2] === 'unpay' && request.method === 'PATCH') {
+      const updated = await env.DB.prepare("UPDATE expenses SET status = 'pending', paid_at = NULL WHERE id = ? AND status = 'paid'")
+        .bind(match[1]).run()
       if (!updated.meta.changes) return json({ error: 'El gasto ya no está en ese estado.' }, 409, headers)
       return json(await readExpense(env, match[1]), 200, headers)
     }
@@ -312,7 +353,7 @@ async function generateRecurringExpenses(env: Env, now: Date): Promise<void> {
   const { today } = localClock(now)
   const { results } = await env.DB.prepare(`
     SELECT id, due_date, recurrence_day FROM expenses
-    WHERE recurrence_day IS NOT NULL AND due_date <= ?
+    WHERE recurrence_day IS NOT NULL AND estimated_date IS NULL AND due_date <= ?
   `).bind(today).all<{ id: string; due_date: string; recurrence_day: number }>()
   for (const expense of results) {
     const nextDate = nextMonthlyDate(expense.due_date, expense.recurrence_day, today)
@@ -321,7 +362,7 @@ async function generateRecurringExpenses(env: Env, now: Date): Promise<void> {
       env.DB.prepare(`
         INSERT INTO expenses (id, person, description, cents, due_date, email, created_at, recurrence_day)
         SELECT ?, person, description, cents, ?, email, ?, recurrence_day FROM expenses
-        WHERE id = ? AND due_date = ? AND recurrence_day = ?
+        WHERE id = ? AND due_date = ? AND recurrence_day = ? AND estimated_date IS NULL AND cents IS NOT NULL
       `).bind(crypto.randomUUID(), nextDate, now.toISOString(), expense.id, expense.due_date, expense.recurrence_day),
       env.DB.prepare(`
         UPDATE expenses SET recurrence_day = NULL WHERE id = ? AND changes() > 0
@@ -337,17 +378,26 @@ function escapeHtml(value: string): string {
 }
 
 function emailContent(expense: ExpenseRow, daysBefore: number) {
-  const title = daysBefore === 0 ? 'Vence hoy' : daysBefore === 1 ? 'Vence mañana' : 'Vence en 2 días'
+  const title = expense.due_date
+    ? daysBefore === 0 ? 'Vence hoy' : daysBefore === 1 ? 'Vence mañana' : 'Vence en 2 días'
+    : daysBefore === 0 ? 'Fecha estimada: hoy' : daysBefore === 1 ? 'Fecha estimada: mañana' : 'Se acerca la fecha estimada'
   const subject = `${title}: ${expense.description} -Casa de ${expense.person} · Gastos-Ofe`
-  const amount = new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS' }).format(expense.cents / 100)
+  const amount = expense.cents === null ? 'Por confirmar' : new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS' }).format(expense.cents / 100)
   const due = new Intl.DateTimeFormat('es-AR', {
     timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric',
-  }).format(new Date(`${expense.due_date}T00:00:00Z`))
+  }).format(new Date(`${reminderDate(expense)}T00:00:00Z`))
+  const dueText = expense.due_date ? due : 'Por confirmar. Fecha estimada: ' + due
+  const missing = [
+    ...(expense.cents === null ? ['el importe'] : []),
+    ...(!expense.due_date ? ['la fecha de vencimiento'] : []),
+  ]
+  const guidance = missing.length ? `Completá ${missing.join(' y ')} en Gastos-Ofe. Si ya pagaste, registrá el pago en la app.`
+    : 'Si ya lo pagaste, marcá el gasto como pagado en la app para dejar de recibir avisos.'
   const safeTitle = escapeHtml(title)
   const safeDescription = escapeHtml(expense.description)
   const safePerson = escapeHtml(expense.person)
   const safeAmount = escapeHtml(amount)
-  const safeDue = escapeHtml(due)
+  const safeDue = escapeHtml(dueText)
   const html = `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>
   <body style="margin:0;background:#edf3f7;color:#182b43;font-family:Arial,Helvetica,sans-serif;padding:32px 12px">
     <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;max-width:560px;margin:auto;background:#fff;border:1px solid #d8e3ec;border-radius:16px;overflow:hidden">
@@ -361,12 +411,12 @@ function emailContent(expense: ExpenseRow, daysBefore: number) {
           <tr><td style="padding:5px 8px;color:#63778b">Importe</td><td style="padding:5px 8px;text-align:right;font-weight:700">${safeAmount}</td></tr>
           <tr><td style="padding:5px 8px;color:#63778b">Vencimiento</td><td style="padding:5px 8px;text-align:right;font-weight:700">${safeDue}</td></tr>
         </table>
-        <p style="margin:25px 0 0;color:#52677d;line-height:1.6">Si ya lo pagaste, marcá el gasto como pagado en la app para dejar de recibir avisos.</p>
+        <p style="margin:25px 0 0;color:#52677d;line-height:1.6">${escapeHtml(guidance)}</p>
       </td></tr>
       <tr><td style="padding:18px 30px;background:#f5f9fb;color:#718295;font-size:12px">Aviso automático de Gastos-Ofe.</td></tr>
     </table>
   </body></html>`
-  const text = `${title}: ${expense.description}\n\nGasto de ${expense.person}\nImporte: ${amount}\nVencimiento: ${due}\n\nSi ya lo pagaste, marcalo en la app para dejar de recibir avisos.`
+  const text = `${title}: ${expense.description}\n\nGasto de ${expense.person}\nImporte: ${amount}\nVencimiento: ${dueText}\n\n${guidance}`
   return { subject, html, text }
 }
 
@@ -444,11 +494,13 @@ async function runReminders(env: Env, now = new Date()): Promise<void> {
   const result = await env.DB.prepare(`
     SELECT * FROM expenses
     WHERE status = 'pending' AND email IS NOT NULL AND email != ''
-      AND due_date IN (?, ?, ?)
+      AND COALESCE(due_date, estimated_date) IN (?, ?, ?)
   `).bind(...targets).all<ExpenseRow>()
 
   for (const expense of result.results) {
-    const daysBefore = targets.indexOf(expense.due_date || '')
+    const date = reminderDate(expense)
+    if (!date) continue
+    const daysBefore = targets.indexOf(date)
     if (daysBefore < 0) continue
     const leaseUntil = Math.floor(now.getTime() / 1000) + 600
     const claim = await env.DB.prepare(`
@@ -458,27 +510,27 @@ async function runReminders(env: Env, now = new Date()): Promise<void> {
       DO UPDATE SET lease_until = excluded.lease_until, last_attempt_at = excluded.last_attempt_at
       WHERE reminders.status = 'sending' AND reminders.lease_until < ?
       RETURNING expense_id
-    `).bind(expense.id, expense.due_date, daysBefore, leaseUntil, now.toISOString(), Math.floor(now.getTime() / 1000)).first()
+    `).bind(expense.id, date, daysBefore, leaseUntil, now.toISOString(), Math.floor(now.getTime() / 1000)).first()
     if (!claim) continue
 
     try {
       // Volvemos a mirar el estado justo antes del envío: pagar o descartar cancela avisos.
       const current = await env.DB.prepare('SELECT * FROM expenses WHERE id = ?').bind(expense.id).first<ExpenseRow>()
-      if (!current || current.status !== 'pending' || current.email !== expense.email || current.due_date !== expense.due_date) {
+      if (!current || current.status !== 'pending' || current.email !== expense.email || reminderDate(current) !== date) {
         await env.DB.prepare('UPDATE reminders SET lease_until = 0 WHERE expense_id = ? AND due_date = ? AND days_before = ? AND lease_until = ?')
-          .bind(expense.id, expense.due_date, daysBefore, leaseUntil).run()
+          .bind(expense.id, date, daysBefore, leaseUntil).run()
         continue
       }
       await sendReminder(current, daysBefore, env)
       await env.DB.prepare(`
         UPDATE reminders SET status = 'sent', sent_at = ?, lease_until = NULL, failed_at = NULL
         WHERE expense_id = ? AND due_date = ? AND days_before = ? AND lease_until = ?
-      `).bind(new Date().toISOString(), expense.id, expense.due_date, daysBefore, leaseUntil).run()
+      `).bind(new Date().toISOString(), expense.id, date, daysBefore, leaseUntil).run()
     } catch (error) {
       console.error('Reminder failed', expense.id, daysBefore, error)
       // El próximo cron podrá reintentar durante el mismo día.
       await env.DB.prepare('UPDATE reminders SET lease_until = 0, failed_at = ? WHERE expense_id = ? AND due_date = ? AND days_before = ? AND lease_until = ?')
-        .bind(new Date().toISOString(), expense.id, expense.due_date, daysBefore, leaseUntil).run()
+        .bind(new Date().toISOString(), expense.id, date, daysBefore, leaseUntil).run()
     }
   }
 }
